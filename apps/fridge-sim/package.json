@@ -3,25 +3,30 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Simulated The Fridge vending machines: machine API, signed webhooks and a touchscreen UI",
+  "description": "Simulated The Fridge vending machines: machine API, signed webhooks and a touchscreen UI (runs on Vercel, state in Firestore)",
   "scripts": {
-    "dev": "node --watch --import tsx src/index.ts",
-    "start": "tsx src/index.ts",
-    "reset": "tsx src/scripts/reset.ts",
+    "dev": "node scripts/copy-jsqr.mjs && next dev -p 4000",
+    "build": "node scripts/copy-jsqr.mjs && next build",
+    "start": "next start -p 4000",
+    "reset": "tsx --env-file-if-exists=.env src/scripts/reset.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
-    "@hono/node-server": "^2.1.6",
     "@hono/swagger-ui": "^0.6.2",
     "@hono/zod-openapi": "^1.6.3",
     "@thefridge/shared": "*",
+    "firebase-admin": "^13.10.0",
     "hono": "^4.13.0",
     "jsqr": "^1.4.0",
+    "next": "^15.5.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
     "zod": "^4.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/react": "^19.1.0",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0",
     "vitest": "^3.2.4"
