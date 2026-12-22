@@ -90,10 +90,14 @@ export function useOrders(enabled = true) {
   });
 }
 
+const FINISHED: OrderDTO["status"][] = ["completed", "delivered", "cancelled", "expired", "failed"];
+
 export function useOrder(id: string) {
   return useQuery({
     queryKey: keys.order(id),
     queryFn: () => api<{ order: OrderDTO }>(`/api/orders/${id}`).then((r) => r.order),
+    // Live updates can miss this browser on Vercel, so an open order also checks for itself.
+    refetchInterval: (query) => (query.state.data && FINISHED.includes(query.state.data.status) ? false : 4_000),
   });
 }
 
