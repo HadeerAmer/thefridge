@@ -1,8 +1,5 @@
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import { swaggerUI } from "@hono/swagger-ui";
-import { serveStatic } from "@hono/node-server/serve-static";
 import { streamSSE } from "hono/streaming";
 import { ZodError } from "zod";
 import {
@@ -20,12 +17,15 @@ import {
 import { API_KEY_HEADER } from "@thefridge/shared/signing";
 import { PRODUCT_BY_SKU } from "@thefridge/shared/fixtures";
 import type { Config } from "../config";
-import type { CloudClient } from "../cloud";
-import { DomainError } from "../domain/errors";
-import type { Fleet } from "../domain/fleet";
+import { DomainError, notFound } from "../domain/errors";
+import { openFleet, type MachineRecord } from "../record";
+import { asOfNow, needsAttention, type Simulator } from "../simulator";
 import type { Touchscreen } from "../touchscreen";
 
-type Deps = { fleet: Fleet; cloud: CloudClient; touchscreen: Touchscreen; config: Config };
+type Deps = { sim: Simulator; touchscreen: Touchscreen; config: Config };
+
+/** Functions on Vercel stop after 5 minutes; close a little earlier and the browser reconnects. */
+const STREAM_MS = 4.5 * 60 * 1000;
 
 const json = <T extends z.ZodType>(schema: T, description: string) => ({
   content: { "application/json": { schema } },
@@ -207,7 +207,7 @@ const simReset = createRoute({
 
 // ------------------------------------------------------------- app
 
-export function createApp({ fleet, cloud, touchscreen, config }: Deps) {
+export function createApp({ sim, touchscreen, config }: Deps) {
   const app = new OpenAPIHono({
     defaultHook: (result, c) => {
       if (!result.success) {
@@ -238,27 +238,35 @@ export function createApp({ fleet, cloud, touchscreen, config }: Deps) {
     await next();
   });
 
-  app.get("/health", (c) => c.json({ ok: true, machines: fleet.list().length, cloudReachable: cloud.online }));
+  app.get("/health", async (c) => {
+    const records = await sim.list();
+    return c.json({ ok: true, machines: records.length, cloudReachable: records.some((r) => r.cloudReachable) });
+  });
 
   // Machine API
-  app.openapi(listMachines, (c) => c.json(fleet.list(), 200));
-  app.openapi(getInventory, (c) => c.json(fleet.inventory(c.req.valid("param").machineId), 200));
-  app.openapi(createHold, (c) => {
+  app.openapi(listMachines, async (c) =>
+    c.json((await sim.list()).map((r) => openFleet(r).summary(r.machine)), 200),
+  );
+  app.openapi(getInventory, async (c) => {
     const { machineId } = c.req.valid("param");
-    return c.json(fleet.createHold(machineId, c.req.valid("json")), 201);
+    return c.json(await sim.change(machineId, (fleet) => fleet.inventory(machineId)), 200);
   });
-  app.openapi(releaseHold, (c) => {
+  app.openapi(createHold, async (c) => {
+    const { machineId } = c.req.valid("param");
+    return c.json(await sim.change(machineId, (fleet) => fleet.createHold(machineId, c.req.valid("json"))), 201);
+  });
+  app.openapi(releaseHold, async (c) => {
     const { machineId, holdId } = c.req.valid("param");
-    return c.json(fleet.releaseHold(machineId, holdId), 200);
+    return c.json(await sim.change(machineId, (fleet) => fleet.releaseHold(machineId, holdId)), 200);
   });
-  app.openapi(vend, (c) => {
+  app.openapi(vend, async (c) => {
     const { machineId } = c.req.valid("param");
-    const result = fleet.vendHold(machineId, c.req.valid("json").holdId, { channel: "courier" });
-    return c.json(result, 200);
+    const { holdId } = c.req.valid("json");
+    return c.json(await sim.change(machineId, (fleet) => fleet.vendHold(machineId, holdId, { channel: "courier" })), 200);
   });
-  app.openapi(setNotice, (c) => {
+  app.openapi(setNotice, async (c) => {
     const { machineId } = c.req.valid("param");
-    return c.json(fleet.update(machineId, { notice: c.req.valid("json").message }), 200);
+    return c.json(await sim.change(machineId, (fleet) => fleet.update(machineId, { notice: c.req.valid("json").message })), 200);
   });
 
   // Simulator controls
@@ -270,49 +278,78 @@ export function createApp({ fleet, cloud, touchscreen, config }: Deps) {
     const session = await touchscreen.pay(c.req.valid("param").sessionId, c.req.valid("json").method);
     return c.json(pickSession(session), 200);
   });
-  app.openapi(simCancel, (c) => c.json(pickSession(touchscreen.cancel(c.req.valid("param").sessionId)), 200));
-  app.openapi(simWalkUp, (c) => {
+  app.openapi(simCancel, async (c) => c.json(pickSession(await touchscreen.cancel(c.req.valid("param").sessionId)), 200));
+  app.openapi(simWalkUp, async (c) => {
+    const { machineId } = c.req.valid("param");
     const { slot, method } = c.req.valid("json");
-    fleet.walkUp(c.req.valid("param").machineId, slot, method);
+    await sim.change(machineId, (fleet) => fleet.walkUp(machineId, slot, method));
     return c.json({ ok: true as const }, 200);
   });
   app.openapi(simRestock, async (c) => {
+    const { machineId } = c.req.valid("param");
     const body = RestockBody.parse(await c.req.json().catch(() => ({})));
-    fleet.restock(c.req.valid("param").machineId, body.slot);
+    await sim.change(machineId, (fleet) => fleet.restock(machineId, body.slot));
     return c.json({ ok: true as const }, 200);
   });
-  app.openapi(simPatch, (c) => c.json(fleet.update(c.req.valid("param").machineId, c.req.valid("json")), 200));
-  app.openapi(simReset, (c) => {
-    fleet.reset();
+  app.openapi(simPatch, async (c) => {
+    const { machineId } = c.req.valid("param");
+    return c.json(await sim.change(machineId, (fleet) => fleet.update(machineId, c.req.valid("json"))), 200);
+  });
+  app.openapi(simReset, async (c) => {
+    await sim.reset();
     return c.json({ ok: true as const }, 200);
   });
 
-  // Touchscreen UI state + live stream
-  app.get("/sim/state", (c) => c.json(uiState({ fleet, cloud, touchscreen, config })));
+  // Touchscreen UI: the full state once, or pushed on every change
+  app.get("/sim/state", async (c) => c.json(uiState(await sim.list(), config)));
   app.get("/sim/stream", (c) =>
     streamSSE(c, async (stream) => {
-      let pending: NodeJS.Timeout | null = null;
-      const notify = () => {
-        pending ??= setTimeout(() => {
-          pending = null;
-          void stream.writeSSE({ event: "refresh", data: String(Date.now()) });
-        }, 80);
-      };
-      fleet.on("changed", notify);
-      touchscreen.on("changed", notify);
-      cloud.on("log", notify);
+      let records: MachineRecord[] = [];
+      let sent = "";
       let open = true;
+      const send = async () => {
+        if (!open || records.length === 0) return;
+        const state = JSON.stringify(uiState(records.map(asOfNow), config));
+        if (state === sent) return;
+        sent = state;
+        await stream.writeSSE({ event: "state", data: state });
+      };
+      const unwatch = sim.store.watch(
+        (latest) => {
+          records = latest;
+          void send();
+        },
+        (error) => {
+          console.error("[http] live updates failed:", error);
+          open = false;
+        },
+      );
       stream.onAbort(() => {
         open = false;
-        fleet.off("changed", notify);
-        touchscreen.off("changed", notify);
-        cloud.off("log", notify);
-        if (pending) clearTimeout(pending);
       });
-      await stream.writeSSE({ event: "refresh", data: "hello" });
-      while (open) {
-        await stream.sleep(20_000);
-        if (open) await stream.writeSSE({ event: "ping", data: "" });
+
+      // While a screen is open it doubles as the machines' clock: holds expire on time.
+      const catchingUp = new Set<string>();
+      const closeAt = Date.now() + STREAM_MS;
+      try {
+        for (let tick = 1; open && Date.now() < closeAt; tick += 1) {
+          await stream.sleep(1000);
+          for (const record of records) {
+            const { id } = record.machine;
+            if (!open || catchingUp.has(id) || !needsAttention(record)) continue;
+            // Not awaited: a slow cloud must not freeze the screen.
+            catchingUp.add(id);
+            void sim
+              .catchUp(id)
+              .catch((error) => console.error("[http] catching up failed:", error))
+              .finally(() => catchingUp.delete(id));
+          }
+          await send(); // cooling changes the temperature without a write
+          if (open && tick % 20 === 0) await stream.writeSSE({ event: "ping", data: "" });
+        }
+      } finally {
+        open = false;
+        unwatch();
       }
     }),
   );
@@ -331,16 +368,10 @@ export function createApp({ fleet, cloud, touchscreen, config }: Deps) {
   });
   app.get("/docs", swaggerUI({ url: "/openapi.json" }));
 
-  // jsQR for the camera scanner, served from node_modules
-  const jsqrSource = readFileSync(createRequire(import.meta.url).resolve("jsqr"), "utf8");
-  app.get("/vendor/jsqr.js", (c) => c.body(jsqrSource, 200, { "content-type": "text/javascript; charset=utf-8" }));
-
-  // The touchscreen UI: always revalidate so edits show up immediately.
-  app.use("/*", async (c, next) => {
-    await next();
-    c.header("Cache-Control", "no-cache");
+  app.notFound((c) => {
+    const { code, message, status } = notFound(c.req.path);
+    return c.json({ error: { code, message } }, status);
   });
-  app.use("/*", serveStatic({ root: "./public" }));
   return app;
 }
 
@@ -353,39 +384,44 @@ function describeZodError(error: ZodError): string {
   return error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; ");
 }
 
-function uiState({ fleet, cloud, touchscreen, config }: Deps) {
+function uiState(records: MachineRecord[], config: Config) {
   const now = Date.now();
   return {
     cloudUrl: config.CLOUD_URL,
-    cloudReachable: cloud.online,
-    pendingWebhooks: cloud.pending,
-    webhooks: cloud.log.slice(0, 25),
-    machines: fleet.snapshot.machines.map((m) => ({
-      ...fleet.summary(m),
-      slots: m.slots.map((s) => {
-        const product = s.sku ? PRODUCT_BY_SKU.get(s.sku) : undefined;
-        const held = m.holds
+    machines: records.map((record) => {
+      const { machine: m } = record;
+      const fleet = openFleet(record);
+      const { lastSeenAt: _, ...summary } = fleet.summary(m);
+      return {
+        ...summary,
+        cloudReachable: record.cloudReachable,
+        pendingWebhooks: record.outbox.length,
+        webhooks: record.webhookLog.slice().reverse(),
+        slots: m.slots.map((s) => {
+          const product = s.sku ? PRODUCT_BY_SKU.get(s.sku) : undefined;
+          const held = m.holds
+            .filter((h) => h.status === "active")
+            .flatMap((h) => h.items)
+            .filter((i) => i.sku === s.sku)
+            .reduce((sum, i) => sum + i.qty, 0);
+          return {
+            ...s,
+            category: product?.category ?? null,
+            layers: product?.art.layers ?? [],
+            accent: product?.art.accent ?? null,
+            heldForSku: held,
+            expiringSoon: Boolean(s.expiresAt && Date.parse(s.expiresAt) - now < 6 * 60 * 60 * 1000),
+          };
+        }),
+        holds: m.holds
           .filter((h) => h.status === "active")
-          .flatMap((h) => h.items)
-          .filter((i) => i.sku === s.sku)
-          .reduce((sum, i) => sum + i.qty, 0);
-        return {
-          ...s,
-          category: product?.category ?? null,
-          layers: product?.art.layers ?? [],
-          accent: product?.art.accent ?? null,
-          heldForSku: held,
-          expiringSoon: Boolean(s.expiresAt && Date.parse(s.expiresAt) - now < 6 * 60 * 60 * 1000),
-        };
-      }),
-      holds: m.holds
-        .filter((h) => h.status === "active")
-        .map((h) => ({ ...h, items: h.items.map((i) => ({ ...i, name: PRODUCT_BY_SKU.get(i.sku)?.shortName ?? i.sku })) })),
-      recentVends: fleet.recentVends(m.id).map((v) => ({
-        ...v,
-        items: v.items.map((i) => ({ ...i, name: PRODUCT_BY_SKU.get(i.sku)?.shortName ?? i.sku })),
-      })),
-      session: touchscreen.latest(m.id),
-    })),
+          .map((h) => ({ ...h, items: h.items.map((i) => ({ ...i, name: PRODUCT_BY_SKU.get(i.sku)?.shortName ?? i.sku })) })),
+        recentVends: fleet.recentVends(m.id).map((v) => ({
+          ...v,
+          items: v.items.map((i) => ({ ...i, name: PRODUCT_BY_SKU.get(i.sku)?.shortName ?? i.sku })),
+        })),
+        session: record.session,
+      };
+    }),
   };
 }
