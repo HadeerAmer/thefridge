@@ -1,8 +1,8 @@
 import { config } from "../config";
-import { Fleet } from "../domain/fleet";
-import { saveStateNow } from "../store";
+import { createStore } from "../store";
 
-// Writes day-one shelves for every machine. Run while the simulator is stopped
-// (when it is running, use the "Reset all machines" button or POST /sim/reset).
-saveStateNow(config.DATA_FILE, Fleet.fresh());
-console.log(`Fridge simulator state reset → ${config.DATA_FILE}`);
+// Day-one shelves for every machine. While the simulator is running locally, use its
+// "Reset all machines" button instead (it keeps the file's contents in memory).
+await createStore(config).reset();
+console.log(`Fridge simulator reset → ${config.FIREBASE_SERVICE_ACCOUNT ? "Firestore" : config.DATA_FILE}`);
+process.exit(0);
