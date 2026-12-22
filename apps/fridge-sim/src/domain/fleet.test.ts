@@ -70,4 +70,16 @@ describe("Fleet vending", () => {
     expect(fleet.machine("cbp-zayed").salesLocked).toBe(true);
     expect(() => fleet.createHold("cbp-zayed", { ref: "x", items: [{ sku: "SAL-CRAB", qty: 1 }], ttlSeconds: 900 })).toThrow(/paused/);
   });
+
+  it("cools down over time and resumes sales without a running clock", () => {
+    const { fleet, events } = setup();
+    fleet.update("cbp-zayed", { temperatureC: 11 });
+    const start = Date.parse(fleet.machine("cbp-zayed").lastSeenAt);
+    expect(fleet.needsSettling("cbp-zayed", start + 5_000)).toBe(false);
+    expect(fleet.needsSettling("cbp-zayed", start + 30_000)).toBe(true);
+    events.length = 0;
+    fleet.settle(start + 30_000);
+    expect(fleet.machine("cbp-zayed").salesLocked).toBe(false);
+    expect(events.some((e) => e.type === "machine.status" && e.machineId === "cbp-zayed" && !e.data.salesLocked)).toBe(true);
+  });
 });

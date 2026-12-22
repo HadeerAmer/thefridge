@@ -28,8 +28,11 @@ import {
 
 const HOUR_MS = 60 * 60 * 1000;
 const RESTOCK_SHELF_LIFE_HOURS = 36;
-const MAX_VEND_HISTORY = 200;
-const MAX_CLOSED_HOLDS_PER_MACHINE = 50;
+const MAX_VEND_HISTORY = 30;
+const MAX_CLOSED_HOLDS_PER_MACHINE = 20;
+/** The cooling unit closes 15% of the gap to its target every 5 seconds. */
+const COOLING_STEP_MS = 5000;
+const COOLING_FACTOR = 0.85;
 
 type FleetEvents = {
   /** Events that must reach the cloud (delivered as signed webhooks). */
@@ -45,9 +48,12 @@ export type MachinePatch = {
 };
 
 /**
- * All simulated machines and the rules a real vending controller enforces:
+ * Simulated machines and the rules a real vending controller enforces:
  * stock can only be held or sold if it is physically there and not already held,
  * and nothing is sold when the machine is offline or too warm.
+ *
+ * There is no running clock: `settle()` brings a machine up to the current time
+ * (expired holds, cooling) and is called whenever the machine is read or used.
  */
 export class Fleet extends EventEmitter<FleetEvents> {
   constructor(
@@ -97,7 +103,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       id: m.id,
       name: m.name,
       status: m.status,
-      temperatureC: m.temperatureC,
+      temperatureC: round1(m.temperatureC),
       salesLocked: m.salesLocked,
       notice: m.notice,
       lastSeenAt: m.lastSeenAt,
@@ -177,7 +183,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return this.toHold(m, hold);
   }
 
-  /** Expires overdue holds. Called by the machine's clock. */
+  /** Expires overdue holds. */
   expireHolds(now = Date.now()): void {
     for (const m of this.state.machines) {
       const overdue = m.holds.filter((h) => h.status === "active" && Date.parse(h.expiresAt) <= now);
@@ -278,32 +284,27 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return this.summary(m);
   }
 
-  /** Cooling drift + heartbeat. Called every few seconds. */
-  tick(options: { heartbeat: boolean }): void {
+  /** True when time alone has changed something the cloud must hear about. */
+  needsSettling(machineId: string, now = Date.now()): boolean {
+    const m = this.machine(machineId);
+    if (m.holds.some((h) => h.status === "active" && Date.parse(h.expiresAt) <= now)) return true;
+    return m.status === "online" && m.salesLocked !== (this.temperatureAt(m, now) > SAFE_MAX_TEMPERATURE_C);
+  }
+
+  /** Brings every machine up to `now`: cooling since it was last touched, then overdue holds. */
+  settle(now = Date.now()): void {
     for (const m of this.state.machines) {
       if (m.status !== "online") continue;
-      const before = m.temperatureC;
-      const pull = (m.targetTemperatureC - m.temperatureC) * 0.15;
-      m.temperatureC = round1(m.temperatureC + pull + (Math.random() - 0.5) * 0.2);
+      m.temperatureC = this.temperatureAt(m, now);
+      m.lastSeenAt = new Date(now).toISOString();
       const lockedBefore = m.salesLocked;
       m.salesLocked = this.shouldLock(m);
-      m.lastSeenAt = new Date().toISOString();
-
-      if (options.heartbeat || lockedBefore !== m.salesLocked) {
-        this.commit(m, [this.statusEvent(m)]);
-      } else if (before !== m.temperatureC) {
-        this.emit("changed", m.id);
-      }
+      if (lockedBefore !== m.salesLocked) this.commit(m, [this.statusEvent(m)]);
     }
+    this.expireHolds(now);
   }
 
-  /** Puts every machine back to its day-one planogram. */
-  reset(): void {
-    this.state = Fleet.fresh();
-    for (const m of this.state.machines) this.commit(m, [this.statusEvent(m), this.snapshotEvent(m)]);
-  }
-
-  /** Re-announces full inventory + status, e.g. when the machine boots. */
+  /** Re-announces full inventory + status, e.g. on first start or after a reset. */
   announce(): void {
     for (const m of this.state.machines) {
       this.emit("machineEvent", this.statusEvent(m));
@@ -333,6 +334,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return Math.max(0, this.onHandFor(m, sku) - this.heldFor(m, sku));
   }
 
+  private temperatureAt(m: MachineState, now: number): number {
+    const elapsed = Math.max(0, now - Date.parse(m.lastSeenAt));
+    return m.targetTemperatureC + (m.temperatureC - m.targetTemperatureC) * COOLING_FACTOR ** (elapsed / COOLING_STEP_MS);
+  }
+
   private shouldLock(m: MachineState): boolean {
     return m.status !== "online" || m.temperatureC > SAFE_MAX_TEMPERATURE_C;
   }
@@ -344,7 +350,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (m.salesLocked) {
       throw new DomainError(
         MachineErrorCode.MachineUnavailable,
-        `${m.name} paused sales: cabinet is ${m.temperatureC}°C`,
+        `${m.name} paused sales: cabinet is ${round1(m.temperatureC)}°C`,
         423,
       );
     }
@@ -421,7 +427,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private statusEvent(m: MachineState): MachineEvent {
     return this.event("machine.status", m.id, {
       status: m.status,
-      temperatureC: m.temperatureC,
+      temperatureC: round1(m.temperatureC),
       salesLocked: m.salesLocked,
       notice: m.notice,
     });
