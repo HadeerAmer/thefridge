@@ -1,5 +1,5 @@
 // The Fridge — machine simulator touchscreen.
-// Renders /sim/state and re-fetches whenever /sim/stream says something changed.
+// Renders the state that /sim/stream pushes on every change (/sim/state is the first load).
 
 const $ = (id) => document.getElementById(id);
 const esc = (value) =>
@@ -20,10 +20,15 @@ const ui = {
 async function load() {
   try {
     const res = await fetch("/sim/state");
-    ui.data = await res.json();
-  } catch {
-    return;
+    if (!res.ok) throw new Error((await res.json())?.error?.message ?? `Error ${res.status}`);
+    show(await res.json());
+  } catch (error) {
+    toast(`Can't load the machines: ${error.message}`, true);
   }
+}
+
+function show(data) {
+  ui.data = data;
   const machines = ui.data.machines;
   if (!machines.some((m) => m.id === ui.machineId)) {
     ui.machineId = (machines.find((m) => m.status === "online") ?? machines[0]).id;
@@ -75,11 +80,11 @@ function renderTabs() {
 
 function renderCloud() {
   const el = $("cloudStatus");
-  const ok = ui.data.cloudReachable;
+  const { cloudReachable: ok, pendingWebhooks: pending } = current();
   el.className = `pill ${ok ? "ok" : "bad"}`;
   el.textContent = ok
-    ? `Cloud connected${ui.data.pendingWebhooks ? ` · ${ui.data.pendingWebhooks} queued` : ""}`
-    : `Cloud unreachable · ${ui.data.pendingWebhooks} queued`;
+    ? `Cloud connected${pending ? ` · ${pending} queued` : ""}`
+    : `Cloud unreachable · ${pending} queued`;
   $("appLink").href = ui.data.cloudUrl;
 }
 
@@ -179,6 +184,7 @@ function renderScreen() {
           <button data-cancel="${s.id}" class="alt">Cancel</button>
         </div>`;
       break;
+    case "paying":
     case "vending":
       el.innerHTML = `<div class="spinner"></div><div class="big">${esc(s.message)}</div>${items}`;
       break;
@@ -247,7 +253,7 @@ function renderHolds() {
 
 function renderLog() {
   const icons = { delivered: "✅", retrying: "⏳", dropped: "⛔" };
-  const entries = ui.data.webhooks.filter((w) => w.machineId === ui.machineId);
+  const entries = current().webhooks;
   $("log").innerHTML = `<h3>Webhooks to cloud</h3>
     ${
       entries.length === 0
@@ -423,13 +429,19 @@ function safeSet(key, value) {
   }
 }
 
-// Live updates
-let refreshTimer = null;
-const events = new EventSource("/sim/stream");
-events.addEventListener("refresh", () => {
-  clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(load, 40);
-});
+// Live updates, only while this tab is visible (each open connection keeps a server function running)
+let events = null;
+function connect() {
+  if (document.hidden) {
+    events?.close();
+    events = null;
+  } else if (!events) {
+    events = new EventSource("/sim/stream");
+    events.addEventListener("state", (event) => show(JSON.parse(event.data)));
+  }
+}
+document.addEventListener("visibilitychange", connect);
+connect();
 setInterval(() => {
   document.querySelectorAll("[data-expires]").forEach((el) => (el.textContent = countdown(el.dataset.expires)));
 }, 1000);
