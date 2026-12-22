@@ -50,11 +50,11 @@ The seed script only ever touches a database whose name ends in `_demo`.
 ## Architecture
 
 ```
- apps/web  (Next.js 15)                         apps/fridge-sim  (Hono)
+ apps/web  (Next.js 15)                         apps/fridge-sim  (Next.js + Hono)
  ├─ customer app (mobile PWA)    REST + API key  ├─ machine API  /api/v1/*   (holds, vend, inventory, notice)
  ├─ admin dashboard  /admin   ─────────────────▶ ├─ OpenAPI docs /docs
  ├─ cloud API  /api/*                            ├─ touchscreen UI + QR scanner + card reader
- ├─ MongoDB (Mongoose)        ◀───────────────── └─ state in .data/state.json
+ ├─ MongoDB (Mongoose)        ◀───────────────── └─ state in Firestore (a local file in dev)
  └─ SSE /api/stream → phones    HMAC-signed webhooks + QR redeem calls
                        packages/shared — zod contracts, request signing, fixtures
 ```
@@ -63,6 +63,7 @@ The seed script only ever touches a database whose name ends in `_demo`.
 - **Reserve flow (saga):** hold units on the machine → charge the card (if paying by card) → one MongoDB transaction writes the order and debits the wallet. If any step fails, the earlier steps are undone (hold released, card refunded).
 - **Machine → cloud** traffic is HMAC-SHA256 signed with a timestamp (replay-safe). Every webhook has an event id that is recorded in a TTL-indexed inbox, so duplicates are ignored.
 - **Live updates** go over Server-Sent Events: stock for everyone, orders and notifications per user, an activity feed for admins.
+- **The simulator has no running clock.** Expired holds and cooling are worked out from saved timestamps whenever a machine is read, so it can run as Vercel functions.
 - **Background jobs** expire overdue holds (with refunds), run the delivery autopilot and re-sync the fleet.
 
 ### Code map
@@ -74,7 +75,10 @@ packages/shared/src/
   fixtures/    real menu (26 items, 6 with label macros), 7 real locations, shelf layouts
 apps/fridge-sim/src/
   domain/fleet.ts   machine rules: holds, FEFO vending, walk-up, temperature lock
-  cloud.ts          in-order webhook outbox with retry + signed redeem/payment calls
+  record.ts         everything one machine remembers (one Firestore document)
+  store.ts          Firestore / local-file storage behind one interface
+  simulator.ts      load → settle to the current time → change → save; in-order webhook outbox with retry
+  cloud.ts          signed webhook, redeem and payment calls
   touchscreen.ts    scan → pay → dispense sessions
   http/app.ts       OpenAPI routes + simulator controls + SSE
 apps/web/src/
@@ -100,6 +104,19 @@ Money is stored as integer piasters. Dates are reasoned about in Africa/Cairo ti
 **Sales and UX ideas included:** app-only price · fresh-saver markdowns near expiry · happy hour · main + drink combo · "your usual" one-tap reorder · goal-aware picks ("you're 38 g short on protein") · cross-fridge search · weekend-proof streaks · machine notices before you walk there.
 
 **Admin:** live KPIs and activity feed · machine alerts · restock list · top sellers · per-machine stock with notices and re-sync · orders · delivery board · price editing / hide from menu · customers + wallet credit · issues with one-click refunds · product requests · all business settings (reservation hold time, promos, loyalty, delivery).
+
+---
+
+## Host it on Vercel
+
+Two Vercel projects from this one repo:
+
+| Project | Root Directory | Environment variables |
+|---|---|---|
+| Web app | `apps/web` | see `apps/web/.env.example`, plus `FRIDGE_API_URL` = the simulator's address |
+| Simulator | `apps/fridge-sim` | `CLOUD_URL` = the web app's address · `MACHINE_API_KEY` = the web app's `FRIDGE_API_KEY` · `WEBHOOK_SECRET` = the web app's `MACHINE_WEBHOOK_SECRET` · `FIREBASE_SERVICE_ACCOUNT` = the service-account JSON from the Firebase console |
+
+The simulator creates its machines in Firestore (collection `sim_machines`) on the first visit.
 
 ---
 
