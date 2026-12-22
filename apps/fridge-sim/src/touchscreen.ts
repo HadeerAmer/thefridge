@@ -1,20 +1,19 @@
-import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import type { RedeemResponse, VendResult } from "@thefridge/shared/contracts";
-import type { CloudClient } from "./cloud";
-import type { Fleet } from "./domain/fleet";
+import { notFound } from "./domain/errors";
 import type { VendRecord } from "./domain/types";
+import type { Simulator } from "./simulator";
 
 /**
  * The machine's customer-facing flow: scan a pickup QR → (pay if due) → dispense.
- * One session per scan; the UI renders the latest session of each machine.
+ * Each machine remembers its latest scan; every step is saved so any screen can follow along.
  */
 
 export type ScanSession = {
   id: string;
   machineId: string;
   code: string;
-  status: "verifying" | "awaiting_payment" | "vending" | "completed" | "rejected" | "cancelled";
+  status: "verifying" | "awaiting_payment" | "paying" | "vending" | "completed" | "rejected" | "cancelled";
   message: string;
   order: RedeemResponse | null;
   vend: VendResult | null;
@@ -25,99 +24,18 @@ export type ScanSession = {
 const DISPENSE_MS = 1400;
 const formatEgp = (cents: number) => `EGP ${(cents / 100).toLocaleString("en-EG")}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const messageOf = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
 
-export class Touchscreen extends EventEmitter<{ changed: [session: ScanSession] }> {
-  private readonly sessions = new Map<string, ScanSession>();
-
-  constructor(
-    private readonly fleet: Fleet,
-    private readonly cloud: CloudClient,
-  ) {
-    super();
-  }
-
-  latest(machineId: string): ScanSession | null {
-    let latest: ScanSession | null = null;
-    for (const s of this.sessions.values()) {
-      if (s.machineId === machineId && (!latest || s.createdAt > latest.createdAt)) latest = s;
-    }
-    return latest;
-  }
-
-  get(sessionId: string): ScanSession | undefined {
-    return this.sessions.get(sessionId);
-  }
+export class Touchscreen {
+  constructor(private readonly sim: Simulator) {}
 
   async scan(machineId: string, rawCode: string): Promise<ScanSession> {
-    const machine = this.fleet.machine(machineId);
-    const code = rawCode.trim().toUpperCase();
-    const session = this.create(machineId, code);
-
-    if (machine.status !== "online" || machine.salesLocked) {
-      return this.update(session, { status: "rejected", message: "Sorry — this fridge is not selling right now." });
-    }
-
-    try {
-      const order = await this.cloud.redeem(machineId, code);
-      session.order = order;
-      if (order.amountDueCents > 0) {
-        return this.update(session, {
-          status: "awaiting_payment",
-          message: `${formatEgp(order.amountDueCents)} to pay · tap your card`,
-        });
-      }
-      await this.dispense(session);
-    } catch (error) {
-      this.update(session, { status: "rejected", message: error instanceof Error ? error.message : "Code not accepted" });
-    }
-    return session;
-  }
-
-  async pay(sessionId: string, method: "card" | "cash"): Promise<ScanSession> {
-    const session = this.require(sessionId);
-    if (session.status !== "awaiting_payment" || !session.order) return session;
-    const payment = {
-      method,
-      amountCents: session.order.amountDueCents,
-      reference: `pos_${randomUUID().slice(0, 8)}`,
-    };
-    try {
-      this.update(session, { message: method === "card" ? "Approving card…" : "Counting cash…" });
-      await this.cloud.reportPayment(session.machineId, session.order.orderId, payment);
-      await this.dispense(session, payment);
-    } catch (error) {
-      this.update(session, { status: "rejected", message: error instanceof Error ? error.message : "Payment failed" });
-    }
-    return session;
-  }
-
-  cancel(sessionId: string): ScanSession {
-    const session = this.require(sessionId);
-    if (session.status === "awaiting_payment" || session.status === "verifying") {
-      this.update(session, { status: "cancelled", message: "Cancelled — your reservation is still held." });
-    }
-    return session;
-  }
-
-  private async dispense(session: ScanSession, payment?: VendRecord["payment"]): Promise<void> {
-    const order = session.order!;
-    const names = order.items.map((i) => `${i.qty > 1 ? `${i.qty}× ` : ""}${i.name}`).join(", ");
-    this.update(session, { status: "vending", message: `Dropping ${names}…` });
-    await sleep(DISPENSE_MS);
-    session.vend = this.fleet.vendHold(session.machineId, order.holdId, {
-      channel: order.purpose === "courier" ? "courier" : "app",
-      payment,
-    });
-    const who = order.customerName ? `, ${order.customerName.split(" ")[0]}` : "";
-    this.update(session, { status: "completed", message: `Enjoy${who}! Always a good cal(l).` });
-  }
-
-  private create(machineId: string, code: string): ScanSession {
     const now = new Date().toISOString();
     const session: ScanSession = {
-      id: `scan_${randomUUID().slice(0, 8)}`,
+      // The id names its machine, so later calls know where to look.
+      id: `${machineId}~${randomUUID().slice(0, 8)}`,
       machineId,
-      code,
+      code: rawCode.trim().toUpperCase(),
       status: "verifying",
       message: "Checking your code…",
       order: null,
@@ -125,21 +43,107 @@ export class Touchscreen extends EventEmitter<{ changed: [session: ScanSession] 
       createdAt: now,
       updatedAt: now,
     };
-    this.sessions.set(session.id, session);
-    if (this.sessions.size > 100) this.sessions.delete(this.sessions.keys().next().value!);
-    this.emit("changed", session);
-    return session;
+    const started = await this.sim.change(machineId, (fleet, record) => {
+      const machine = fleet.machine(machineId);
+      const selling = machine.status === "online" && !machine.salesLocked;
+      record.session = selling
+        ? session
+        : { ...session, status: "rejected", message: "Sorry — this fridge is not selling right now." };
+      return record.session;
+    });
+    if (started.status === "rejected") return started;
+
+    try {
+      const order = await this.sim.cloud.redeem(machineId, session.code);
+      if (order.amountDueCents > 0) {
+        return await this.save(session, {
+          order,
+          status: "awaiting_payment",
+          message: `${formatEgp(order.amountDueCents)} to pay · tap your card`,
+        });
+      }
+      return await this.dispense({ ...session, order });
+    } catch (error) {
+      return this.save(session, { status: "rejected", message: messageOf(error, "Code not accepted") });
+    }
   }
 
-  private update(session: ScanSession, patch: Partial<Pick<ScanSession, "status" | "message">>): ScanSession {
-    Object.assign(session, patch, { updatedAt: new Date().toISOString() });
-    this.emit("changed", session);
-    return session;
+  async pay(sessionId: string, method: "card" | "cash"): Promise<ScanSession> {
+    const machineId = machineOf(sessionId);
+    // Claiming the session first means a double tap can't charge twice.
+    const { session, claimed } = await this.sim.change(machineId, (_fleet, record) => {
+      const current = record.session;
+      if (current?.id !== sessionId) throw notFound(`Session ${sessionId}`);
+      if (current.status !== "awaiting_payment" || !current.order) return { session: current, claimed: false };
+      record.session = {
+        ...current,
+        status: "paying",
+        message: method === "card" ? "Approving card…" : "Counting cash…",
+        updatedAt: new Date().toISOString(),
+      };
+      return { session: record.session, claimed: true };
+    });
+    if (!claimed) return session;
+
+    const payment = { method, amountCents: session.order!.amountDueCents, reference: `pos_${randomUUID().slice(0, 8)}` };
+    try {
+      await this.sim.cloud.reportPayment(machineId, session.order!.orderId, payment);
+      return await this.dispense(session, payment);
+    } catch (error) {
+      return this.save(session, { status: "rejected", message: messageOf(error, "Payment failed") });
+    }
   }
 
-  private require(sessionId: string): ScanSession {
-    const session = this.sessions.get(sessionId);
-    if (!session) throw new Error(`Session ${sessionId} not found`);
-    return session;
+  async cancel(sessionId: string): Promise<ScanSession> {
+    return this.sim.change(machineOf(sessionId), (_fleet, record) => {
+      const current = record.session;
+      if (current?.id !== sessionId) throw notFound(`Session ${sessionId}`);
+      if (current.status === "awaiting_payment") {
+        record.session = {
+          ...current,
+          status: "cancelled",
+          message: "Cancelled — your reservation is still held.",
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      return record.session!;
+    });
   }
+
+  private async dispense(session: ScanSession, payment?: VendRecord["payment"]): Promise<ScanSession> {
+    const order = session.order!;
+    const names = order.items.map((i) => `${i.qty > 1 ? `${i.qty}× ` : ""}${i.name}`).join(", ");
+    await this.save(session, { order, status: "vending", message: `Dropping ${names}…` });
+    await sleep(DISPENSE_MS);
+
+    const who = order.customerName ? `, ${order.customerName.split(" ")[0]}` : "";
+    return this.sim.change(session.machineId, (fleet, record) => {
+      const vend = fleet.vendHold(session.machineId, order.holdId, {
+        channel: order.purpose === "courier" ? "courier" : "app",
+        payment,
+      });
+      const done: ScanSession = {
+        ...session,
+        vend,
+        status: "completed",
+        message: `Enjoy${who}! Always a good cal(l).`,
+        updatedAt: new Date().toISOString(),
+      };
+      if (record.session?.id === session.id) record.session = done;
+      return done;
+    });
+  }
+
+  /** Saves progress, unless someone has scanned another code meanwhile. */
+  private save(session: ScanSession, patch: Partial<ScanSession>): Promise<ScanSession> {
+    return this.sim.change(session.machineId, (_fleet, record) => {
+      const next = { ...session, ...patch, updatedAt: new Date().toISOString() };
+      if (record.session?.id === session.id) record.session = next;
+      return next;
+    });
+  }
+}
+
+function machineOf(sessionId: string): string {
+  return sessionId.split("~")[0]!;
 }

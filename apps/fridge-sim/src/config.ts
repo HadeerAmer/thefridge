@@ -1,17 +1,15 @@
 import { z } from "zod";
 
-try {
-  process.loadEnvFile(".env");
-} catch {
-  // No .env file — fall back to the development defaults below.
-}
+const blankAsUnset = (value: unknown) => (value === "" ? undefined : value);
 
 const EnvSchema = z.object({
-  PORT: z.coerce.number().int().positive().default(4000),
-  CLOUD_URL: z.url().default("http://localhost:3000"),
-  MACHINE_API_KEY: z.string().min(8).default("dev-machine-api-key"),
-  WEBHOOK_SECRET: z.string().min(8).default("dev-webhook-secret"),
-  DATA_FILE: z.string().default(".data/state.json"),
+  CLOUD_URL: z.preprocess(blankAsUnset, z.url().default("http://localhost:3000")).transform((url) => url.replace(/\/+$/, "")),
+  MACHINE_API_KEY: z.preprocess(blankAsUnset, z.string().min(8).default("dev-machine-api-key")),
+  WEBHOOK_SECRET: z.preprocess(blankAsUnset, z.string().min(8).default("dev-webhook-secret")),
+  /** The service-account JSON from the Firebase console (raw or base64). Unset = local file, for development. */
+  FIREBASE_SERVICE_ACCOUNT: z.preprocess(blankAsUnset, z.string().optional()),
+  DATA_FILE: z.preprocess(blankAsUnset, z.string().default(".data/state.json")),
+  VERCEL: z.string().optional(),
 });
 
 export const config = EnvSchema.parse(process.env);
